@@ -1,0 +1,535 @@
+---
+title: "IBM Stock Analysis"
+author: "Harsh"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: cerulean
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+library(jsonlite)
+library(httr)
+library(dplyr)
+library(DBI)
+library(RMySQL)
+library(ggplot2)
+library(corrplot)
+library(forecast)
+
+```
+
+# Introduction
+
+International Business Machines (IBM) is a global technology company whose stock is widely followed in equity markets.
+
+This report analyzes IBM’s historical daily and monthly stock data, focusing on data quality, trends across different time scales, correlations, and forecasting of closing prices.
+
+Objectives
+
+-   Clean and prepare IBM stock data (monthly, daily, yearly) for analysis.
+
+-   Explore trends in closing prices and trading volume across time scales.
+
+-   Examine correlations among key variables and perform basic hypothesis testing.
+
+-   Build ARIMA-based forecasts for daily, monthly, and yearly closing prices and interpret the results.
+
+# Data Acquisition and Storage
+
+## API Fetching and MySQL Ingestion
+
+This section retrieves IBM monthly and daily data from Alpha Vantage, converts JSON to data frames, and persists them to MySQL.
+
+```{r data fetch, message=FALSE}
+# Connect to MySQL
+conn <- dbConnect(
+  RMySQL::MySQL(),
+  dbname = "basecamp",
+  host = "localhost",
+  port = 3306,
+  user = "Rsql",
+  password = "1234",
+  client.flag = as.integer(bitwOr(65536L, 128L))
+)
+
+# API key and symbol
+api_key <- "00S2AU0YMUW0XFKL"
+symbol <- "IBM"
+
+# Fetch monthly data
+url_monthly <- paste0(
+  "https://www.alphavantage.co/query?",
+  "function=TIME_SERIES_MONTHLY",
+  "&symbol=", symbol,
+  "&apikey=", api_key
+)
+
+response_monthly <- GET(url_monthly)
+data_monthly <- content(response_monthly, "text") %>% fromJSON(flatten = TRUE)
+
+time_series_monthly <- data_monthly[["Monthly Time Series"]]
+stock_df_monthly <- as.data.frame(do.call(rbind, time_series_monthly), stringsAsFactors = FALSE)
+stock_df_monthly$timestamp <- as.POSIXct(rownames(stock_df_monthly), format = "%Y-%m-%d")
+colnames(stock_df_monthly) <- gsub("^\\d+\\. ", "", colnames(stock_df_monthly))
+stock_df_monthly <- stock_df_monthly[, c("timestamp", "open", "high", "low", "close", "volume")]
+stock_df_monthly[, 2:ncol(stock_df_monthly)] <- lapply(stock_df_monthly[, 2:ncol(stock_df_monthly)], as.numeric)
+
+# Insert monthly into MySQL
+dbWriteTable(
+  conn,
+  name = "stock_data_ibm_monthly",
+  value = stock_df_monthly,
+  append = TRUE,
+  row.names = FALSE
+)
+
+# Fetch daily data
+url_daily <- paste0(
+  "https://www.alphavantage.co/query?",
+  "function=TIME_SERIES_DAILY",
+  "&symbol=", symbol,
+  "&apikey=", api_key
+)
+
+response_daily <- GET(url_daily)
+data_daily <- content(response_daily, "text") %>% fromJSON(flatten = TRUE)
+
+time_series_daily <- data_daily[["Time Series (Daily)"]]
+stock_df_daily <- as.data.frame(do.call(rbind, time_series_daily), stringsAsFactors = FALSE)
+stock_df_daily$timestamp <- as.POSIXct(rownames(stock_df_daily), format = "%Y-%m-%d")
+colnames(stock_df_daily) <- gsub("^\\d+\\. ", "", colnames(stock_df_daily))
+stock_df_daily <- stock_df_daily[, c("timestamp", "open", "high", "low", "close", "volume")]
+stock_df_daily[, 2:ncol(stock_df_daily)] <- lapply(stock_df_daily[, 2:ncol(stock_df_daily)], as.numeric)
+
+# Insert daily into MySQL
+dbWriteTable(
+  conn,
+  name = "stock_data_ibm_daily",
+  value = stock_df_daily,
+  append = TRUE,
+  row.names = FALSE
+)
+
+# Close connection
+dbDisconnect(conn)
+
+head_monthly <- head(stock_df_monthly)
+head_daily <- head(stock_df_daily)
+
+summary(cars)
+```
+
+### Description
+
+-   The code calls Alpha Vantage’s monthly and daily time series endpoints for IBM and converts JSON responses into tidy R data frames.
+-   The data frames are saved into MySQL tables, creating a local store for repeated analysis and future extensions.
+
+### Conclusion
+
+This step produces clean, typed monthly and daily IBM stock tables in MySQL and R, providing the basis for all subsequent analysis.
+
+# Data Structure and Preprocessing
+
+##Structural Summary and Missing Values This section inspects structure, summary statistics, and missing values for monthly and daily data.
+
+```{r pipeline, echo=FALSE}
+data_summary <- function(data) {
+  print(sapply(data, class))
+  print(head(data))
+  print(summary(data))
+  print(str(data))
+  print(colSums(is.na(data)))
+}
+
+data_summary(stock_df_monthly)
+data_summary(stock_df_daily)
+
+```
+
+### Description
+
+-   The helper function reports data types, previews rows, descriptive statistics, and counts of missing values for each column.
+-   This confirms that numeric fields are correctly typed and any data gaps are visible before modeling.
+
+### Conclusion
+
+Both monthly and daily IBM data sets are structurally consistent, with numeric price and volume columns ready for transformation and modeling.
+
+# Outliers: Detection and Treatment
+
+Outliers are common in financial series, so they are visualized and optionally smoothed.
+
+```{r data-dection , echo=FALSE}
+ploting_outliers <- function(data, col_name) {
+  boxplot(data[[col_name]], na.rm = TRUE, main = paste0("Boxplot of ", col_name))
+}
+
+# Initial outlier visualization (monthly)
+ploting_outliers(stock_df_monthly, "open")
+ploting_outliers(stock_df_monthly, "high")
+ploting_outliers(stock_df_monthly, "low")
+ploting_outliers(stock_df_monthly, "close")
+ploting_outliers(stock_df_monthly, "volume")
+
+handle_outliers <- function(data, col_name) {
+  Q1 <- quantile(data[[col_name]], 0.25, na.rm = TRUE)
+  Q3 <- quantile(data[[col_name]], 0.75, na.rm = TRUE)
+  IQR <- Q3 - Q1
+  
+  lower_bound <- Q1 - 1.5 * IQR
+  upper_bound <- Q3 + 1.5 * IQR
+  
+  median_value <- median(data[[col_name]], na.rm = TRUE)
+  outlier_mask <- data[[col_name]] < lower_bound | data[[col_name]] > upper_bound
+  
+  num_replaced <- sum(outlier_mask, na.rm = TRUE)
+  data[outlier_mask, col_name] <- median_value
+  
+  cat(sprintf("Column '%s': %d outliers replaced with median (%.2f)\n", col_name, num_replaced, median_value))
+  return(data)
+}
+
+cols_to_process <- c("high", "low", "volume")
+for (col in cols_to_process) {
+  stock_df_monthly <- handle_outliers(stock_df_monthly, col)
+  stock_df_daily <- handle_outliers(stock_df_daily, col)
+}
+
+# Visualize after handling
+ploting_outliers(stock_df_monthly, "high")
+ploting_outliers(stock_df_monthly, "low")
+ploting_outliers(stock_df_monthly, "volume")
+
+ploting_outliers(stock_df_daily, "high")
+ploting_outliers(stock_df_daily, "low")
+ploting_outliers(stock_df_daily, "volume")
+
+
+
+
+
+```
+
+## Description
+
+-   Boxplots show potential outliers in price and volume series for monthly and daily data.
+
+-   Outliers beyond interquartile thresholds are replaced with medians, reducing the impact of extreme values while preserving overall level.
+
+##Conclusion
+
+After outlier handling, IBM price and volume series are more robust for correlation analysis and ARIMA modeling.
+
+# Date Features: Year, Month, Day
+
+Date-derived features are added for multi-scale trend analysis.
+
+```{r analysis,echo=FALSE}
+x <- as.Date(stock_df_monthly$timestamp)
+y <- as.Date(stock_df_daily$timestamp)
+
+month <- as.numeric(format(x, "%m"))
+date <- as.numeric(format(y, "%d"))
+year <- as.numeric(format(x, "%Y"))
+
+df_daily <- cbind(stock_df_daily, date)
+df_monthly <- cbind(stock_df_monthly, month)
+df_yearly <- cbind(stock_df_monthly, year)
+
+head(df_daily)
+head(df_monthly)
+head(df_yearly)
+
+
+
+
+```
+
+## Description
+
+-   Year, month, and day components are extracted from timestamps and attached to the data frames.
+
+-   Separate df_daily, df_monthly, and df_yearly objects allow analysis at multiple temporal resolutions.
+
+## Conclusion
+
+With explicit date features, the analysis can now describe IBM stock behavior across calendar cycles and long-term horizons.
+
+# Trend Analysis
+
+##Monthly Closing Price Patterns
+
+Monthly patterns are explored using average closing prices by calendar month.
+
+```{r trend,echo=FALSE}
+mx_closing_monthly <- max(df_monthly$close, na.rm = TRUE)
+min_closing_monthly <- min(df_monthly$close, na.rm = TRUE)
+print(paste0("Maximum monthly closing value: ", mx_closing_monthly))
+print(paste0("Minimum monthly closing value: ", min_closing_monthly))
+
+df_monthly$month_name <- format(df_monthly$timestamp, "%B")
+df_sorted <- df_monthly[order(df_monthly$timestamp), ]
+
+stock_monthly_close <- aggregate(close ~ month_name, data = df_sorted, FUN = mean)
+
+monthly_plot <- ggplot(stock_monthly_close, aes(x = month_name, y = close, group = 1)) +
+  geom_line(color = "blue") +
+  geom_point(color = "red") +
+  ggtitle("Monthly Average Closing Price") +
+  xlab("Month") +
+  ylab("Average Close") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+monthly_plot
+
+cor_month_close <- cor(df_monthly$month, df_monthly$close, method = "pearson", use = "complete.obs")
+print(paste0("Correlation of month over close price is ", cor_month_close))
+
+
+
+```
+
+### Description
+
+-   The plot shows average closing prices for each calendar month, making seasonal tendencies easier to spot.
+
+-   The Pearson correlation between numeric month and close gives a rough measure of whether prices trend up or down across the year.
+
+### Conclusion
+
+IBM’s monthly averages reveal whether particular months tend to be stronger or weaker and whether there is a systematic seasonal drift in closing prices.
+
+# Daily Trend by Day of Week
+
+Average closing prices by weekday highlight short-horizon behavior.
+
+```{r daily,echo=FALSE}
+min_daily <- min(df_daily$date, na.rm = TRUE)
+max_daily <- max(df_daily$date, na.rm = TRUE)
+print(paste0("Minimum day index in sample: ", min_daily))
+print(paste0("Maximum day index in sample: ", max_daily))
+
+df_daily$day_of_week <- weekdays(as.Date(df_daily$timestamp))
+
+stock_daily_close <- aggregate(close ~ day_of_week, data = df_daily, FUN = "mean")
+
+daily_plot <- ggplot(data = stock_daily_close, aes(x = day_of_week, y = close, group = 1)) +
+  geom_line(color = "blue") +
+  geom_point(color = "red") +
+  ggtitle("Daily Average Closing Price by Weekday") +
+  xlab("Day of Week") +
+  ylab("Average Close") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+daily_plot
+
+cor_day_close <- cor(df_daily$date, df_daily$close, method = "pearson", use = "complete.obs")
+print(paste0("Correlation of day index over close price is ", cor_day_close))
+
+
+
+```
+
+## Description
+
+-   The weekday plot shows whether IBM tends to close higher or lower on certain days, which may relate to news flow and trading patterns.
+-   The correlation of calendar day-of-month with close provides a coarse check for within-month drift.
+
+## Conclusion
+
+Daily-of-week averages provide insight into recurring weekly patterns in IBM closing prices, while the correlation shows whether prices drift across the month.
+
+# Yearly Trend in Closing Prices
+
+Yearly aggregates reveal long-term stock behavior.
+
+```{r yearly trend,echo=FALSE}
+min_yearly <- min(df_yearly$year, na.rm = TRUE)
+max_yearly <- max(df_yearly$year, na.rm = TRUE)
+print(paste0("Minimum year in sample: ", min_yearly))
+print(paste0("Maximum year in sample: ", max_yearly))
+
+stock_yearly_close <- aggregate(close ~ year, data = df_yearly, FUN = "mean")
+
+yearly_plot <- ggplot(data = stock_yearly_close, aes(x = year, y = close, group = 1)) +
+  geom_line(color = "blue") +
+  geom_point(color = "red") +
+  ggtitle("Yearly Average Closing Price") +
+  xlab("Year") +
+  ylab("Average Close") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+yearly_plot
+
+cor_year_close <- cor(df_yearly$year, df_yearly$close, method = "pearson", use = "complete.obs")
+print(paste0("Correlation of year over close price is ", cor_year_close))
+
+
+
+```
+
+## Description
+
+-   Yearly average closing prices summarize IBM’s performance over time, smoothing noise into a structural trend.
+
+-   Correlation between year and close quantifies whether the long-term trend is generally upward or downward over the sample.
+
+## Conclusion
+
+The yearly trend plot and correlation indicate IBM’s long-run direction, showing whether recent prices are high or low relative to history.
+
+# Feature Scaling and Hypothesis Testing
+
+## Feature Scaling for Modeling
+
+Features are scaled to support models and distance-based methods.
+
+```{r testing trend,echo=FALSE}
+# Monthly
+df_monthly$scaled_close <- scale(df_monthly$close)
+df_monthly$scaled_volume <- (df_monthly$volume - min(df_monthly$volume)) / (max(df_monthly$volume) - min(df_monthly$volume))
+
+# Daily
+df_daily$scaled_close <- scale(df_daily$close)
+df_daily$scaled_volume <- (df_daily$volume - min(df_daily$volume)) / (max(df_daily$volume) - min(df_daily$volume))
+
+# Yearly
+df_yearly$scaled_close <- scale(df_yearly$close)
+df_yearly$scaled_volume <- (df_yearly$volume - min(df_yearly$volume)) / (max(df_yearly$volume) - min(df_yearly$volume))
+
+
+
+```
+
+### Description
+
+-   Closing prices are standardized (zero mean, unit variance), and volume is rescaled to.
+-   This makes features comparable in scale and prevents large-magnitude variables from dominating models.
+
+### Conclusion
+
+Scaled close and volume variables are ready for use in machine learning models or clustering that are sensitive to feature magnitudes.
+
+# Comparing Price Levels: t-Tests
+
+Mean closing prices are compared across aggregation levels.
+
+```{r compare ,echo=FALSE}
+monthly_close <- df_monthly$close
+daily_close <- df_daily$close
+yearly_close <- df_yearly$close
+
+t_test_result <- t.test(monthly_close, daily_close)
+t_test_result2 <- t.test(yearly_close, monthly_close)
+
+print(t_test_result)
+print(t_test_result2)
+
+
+
+```
+
+## Description
+
+-   A t-test compares average monthly vs daily closing prices to see if the aggregation level changes the estimated mean.
+
+-   A second t-test compares yearly vs monthly average closing prices to test for structural differences.
+
+## Conclusion
+
+The p-values indicate whether differences in mean IBM closing prices across time scales are statistically significant or likely due to random variation.
+
+# Correlation Analysis
+
+## Correlation Matrices and Heatmaps
+
+Correlation matrices summarize relationships among prices, volume, and time indices.
+
+```{r correlation , echo=FALSE}
+# Monthly
+cor_matrix_monthly <- cor(df_monthly[, c("open", "high", "low", "close", "volume", "month")], use = "complete.obs")
+print(cor_matrix_monthly)
+corrplot(cor_matrix_monthly, method = "circle")
+
+# Daily
+cor_matrix_daily <- cor(df_daily[, c("open", "high", "low", "close", "volume", "date")], use = "complete.obs")
+print(cor_matrix_daily)
+corrplot(cor_matrix_daily, method = "circle")
+
+# Yearly
+cor_matrix_yearly <- cor(df_yearly[, c("open", "high", "low", "close", "volume", "year")], use = "complete.obs")
+print(cor_matrix_yearly)
+corrplot(cor_matrix_yearly, method = "circle")
+
+
+
+
+
+
+
+```
+
+### Description
+
+-   Heatmaps visualize how strongly IBM’s open, high, low, close, and volume move together and how they relate to month, day, or year.
+-   Strong correlations among price fields are expected, while volume correlations may signal whether large activity coincides with big moves.
+
+### Conclusion
+
+The correlation structure confirms tight links among price components and clarifies how volume interacts with price moves across different horizons.
+
+# Time Series Modeling and Forecasting
+
+## ARIMA Models on Close Prices
+
+ARIMA models capture temporal dependence and generate forecasts.
+
+```{r forecasting , echo=FALSE}
+ts_monthly <- ts(df_monthly$close, frequency = 12)
+ts_daily <- ts(df_daily$close, frequency = 30)
+ts_yearly <- ts(df_yearly$close)
+
+fit_month <- auto.arima(ts_monthly)
+fit_daily <- auto.arima(ts_daily)
+fit_yearly <- auto.arima(ts_yearly)
+
+forecast_result_monthly <- forecast(fit_month, h = 12)
+forecast_result_daily <- forecast(fit_daily, h = 7)
+forecast_result_yearly <- forecast(fit_yearly, h = 5)
+
+print(forecast_result_daily)
+
+plot(forecast_result_monthly, main = "Monthly Closing Price Forecast", ylab = "Closing Price", xlab = "Time")
+plot(forecast_result_daily, main = "Daily Closing Price Forecast", ylab = "Closing Price", xlab = "Time")
+plot(forecast_result_yearly, main = "Yearly Closing Price Forecast", ylab = "Closing Price", xlab = "Time")
+
+
+
+
+
+
+
+```
+
+### Description
+
+-   ARIMA models for daily, monthly, and yearly closing price series use automatic order selection to match observed autocorrelation.
+
+-   Forecast plots show point predictions and confidence intervals for IBM closing prices over short and medium horizons.
+
+### Conclusion
+
+ARIMA forecasts provide a quantitative baseline for IBM’s future closing prices, illustrating expected trajectories and uncertainty bands while acknowledging that real-world events can shift prices outside model assumptions.
+
+# Overall Conclusions
+
+-   IBM’s stock series exhibit clear structure across monthly, daily, and yearly aggregations, with strong correlations among price fields and meaningful relationships to calendar time.
+
+-   Outlier handling and feature scaling improve stability of estimates, t-tests highlight differences in mean closing prices across time scales, and ARIMA models offer baseline forecasts under historical dynamics.
